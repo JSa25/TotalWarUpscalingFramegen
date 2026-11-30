@@ -669,9 +669,10 @@ static void unproject(const float *inv, float x, float y, float z, float *w)   /
 
 /* How far the view jumped since the previous frame, in NDC (2 = the screen's width), for camera cuts (end turn, a jump
    to a settlement or unit): a new view, not motion, so DLSS must not blend the last frame into it (frame generation
-   shows a ghost of the old view). The ground (plane y = 0, the game's world is y up; the far plane where a ray misses
-   it) under a 3 x 3 grid of screen points, back into the previous frame: the median distance moved, 100 when a point
-   is behind the previous camera. log: the camera's position and direction (checks y up). */
+   shows a ghost of the old view; Rome 2 DLSS_LOG 52). The ground (plane y = 0: the game's world is y up, checked on
+   Attila's battle camera captures) under a 3 x 3 grid of screen points (the far plane where a ray misses it), back into
+   the previous frame: the median distance moved, 100 when a point is behind the previous camera. log: the camera's
+   position and direction. */
 static float camera_jump(const float *vp, const float *prev_vp, int log)
 {
     float iv[16], d[9];
@@ -807,7 +808,10 @@ static int bridge_main(int argc, char **argv)
     sh->fg_max = p12_fg_max();   /* the game reads it once helper_ok is set */
     b_n0 = b_started = sh->done;   /* a helper started after another one goes on from its last frame */
     if (b_n0) fprintf(stderr, "  started after another helper: from frame %u\n", b_n0);
+    void p12_step(const char *what);
+    p12_step("reading the NVIDIA driver settings");
     int dv = p12_driver_vsync();
+    p12_step("ready");
     sh->driver_vsync = (uint32_t)(dv + 1);
     fprintf(stderr, "  NVIDIA driver Vertical sync: %s\n", dv == 0 ? "the application decides" : dv == 1 ? "forced on" : dv == 2 ? "forced off"
                                                          : dv == 3 ? "Fast Sync" : "unknown");
@@ -851,8 +855,8 @@ static int bridge_main(int argc, char **argv)
         /* no history: the first frame, a frame without the scene (menu, loading) and the first one with it again, SR just
            switched on or changed, a camera cut, a frame long after the previous one (end turn: the game stalls on a frame
            while the AI moves, then the picture changes with the camera still; a generated frame between the two is a
-           ghost of the old picture). SR on: sh->reset is still the previous frame's here (the game sets it at Present),
-           a frame without SR inputs has no scene */
+           ghost of the old picture; Rome 2 DLSS_LOG 52). SR on: sh->reset is still the previous frame's here (the game
+           sets it at Present), a frame without SR inputs has no scene */
         LARGE_INTEGER ft;
         QueryPerformanceCounter(&ft);
         double gap_ms = n ? (double)(ft.QuadPart - b_frame_t.QuadPart) * 1000 / qpf.QuadPart : 0;

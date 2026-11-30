@@ -70,7 +70,7 @@ static bool fg_ok;
 // window's own process only), so V-Sync is what keeps them whole. With frame generation only where DLSS-G supports it
 // (ProgrammingGuideDLSS_G 22).
 static bool vsync_fg;
-static bool vs_user_off;   // the player turned V-Sync off (the game's settings / F11 panel): no cap, frames may tear
+static bool vs_user_off;   // the player turned V-Sync off (settings.txt vsync=off / the F11 panel): no cap, frames may tear
 extern "C" void p12_set_vsync_off(int off) { vs_user_off = off != 0; }
 static HWND p_hwnd;
 static uint32_t st_vsync_on, st_vsync_off;
@@ -157,18 +157,33 @@ static void logcb(LogType type, const char *msg)
     if (type != LogType::eInfo) fprintf(stderr, "  [SL %s] %s", type == LogType::eError ? "error" : "warn", msg);
 }
 
-static bool signed_by_nvidia(const wchar_t *path)
+// timestamped startup steps in the helper's log, so a start that runs out of time shows where it was (a laptop's
+// start took 11-13 s, and its log stopped with no hint; improvement, AGENT_LOG 220)
+static ULONGLONG p_t0;
+static void step(const char *what)
+{
+    if (!p_t0) p_t0 = GetTickCount64();
+    fprintf(stderr, "  p12: [%llu ms] %s\n", GetTickCount64() - p_t0, what);
+    fflush(stderr);
+}
+
+extern "C" void p12_step(const char *what) { step(what); }   // helper64.c's steps
+
+static bool verify(const wchar_t *path, DWORD prov)
 {
     WINTRUST_FILE_INFO fi = { sizeof fi, path, nullptr, nullptr };
     GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     WINTRUST_DATA wd = {};
     wd.cbStruct = sizeof wd; wd.dwUIChoice = WTD_UI_NONE; wd.fdwRevocationChecks = WTD_REVOKE_NONE;
-    wd.dwUnionChoice = WTD_CHOICE_FILE; wd.pFile = &fi; wd.dwStateAction = WTD_STATEACTION_VERIFY;
+    wd.dwUnionChoice = WTD_CHOICE_FILE; wd.pFile = &fi; wd.dwStateAction = WTD_STATEACTION_VERIFY; wd.dwProvFlags = prov;
     LONG r = WinVerifyTrust(nullptr, &action, &wd);
     wd.dwStateAction = WTD_STATEACTION_CLOSE;
     WinVerifyTrust(nullptr, &action, &wd);
     return r == 0;
 }
+// first from what this PC has cached (no network: a slow or offline connection cannot hold up the start), then, if
+// that is not enough, as before (Windows may fetch a missing certificate)
+static bool signed_by_nvidia(const wchar_t *path) { return verify(path, WTD_CACHE_ONLY_URL_RETRIEVAL) || verify(path, 0); }
 
 static ID3D12Resource *open_shared(ID3D11Texture2D *t)
 {
@@ -326,7 +341,9 @@ static int init_core(const LUID *luid, HWND hwnd, uint32_t w, uint32_t h, const 
     pref.engine = EngineType::eCustom; pref.engineVersion = "1.0";
     pref.projectId = "5b0f6f3c-2d4e-4d8a-9a51-7a3c9e2f1b64";   // our own GUID for this proof
     pref.renderAPI = RenderAPI::eD3D12;
+    step("starting NVIDIA Streamline");
     Result r = p_slInit(pref, kSDKVersion);
+    step("Streamline started");
     if (r != Result::eOk) { fprintf(stderr, "p12: slInit failed (%d)\n", (int)r); return 0; }
 
     IDXGIFactory4 *fac;
@@ -353,9 +370,11 @@ static int init_core(const LUID *luid, HWND hwnd, uint32_t w, uint32_t h, const 
     // mixed mode: no DLSS-G here, so AMD FSR frame generation on AMD's own swapchain (Windows' DXGI, not Streamline's);
     // DLSS upscaling as always. Only for a game side that knows FSR (tech != 0): an older one would show it as DLSS.
     // FGB_FSR_NOFG=1: no frame generation, as the release helper on RTX 20 / 30
-    if (p_tech && !fg_ok && sup_sr == Result::eOk && !dev_getenv("FGB_FSR_NOFG")) ffx_fg = load_ffx();
+    if (p_tech && !fg_ok && sup_sr == Result::eOk && !dev_getenv("FGB_FSR_NOFG")) { step("loading AMD FSR frame generation"); ffx_fg = load_ffx(); }
 
+    step("creating the Direct3D 12 device");
     HRESULT hr = slD3D12CreateDevice(ad12, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), (void **)&d12);
+    step("Direct3D 12 device ready");
     if (FAILED(hr)) { fprintf(stderr, "p12: D3D12CreateDevice 0x%08lx\n", hr); return 0; }
     p_slSetD3DDevice(d12);
     D3D12_COMMAND_QUEUE_DESC qd = { D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0 };
@@ -441,6 +460,7 @@ extern "C" int p12_init(ID3D11Device *d11, ID3D11DeviceContext *ctx11, HWND hwnd
 extern "C" int p12_bridge_init(uint32_t luid_lo, int32_t luid_hi, HWND hwnd, uint32_t w, uint32_t h, const wchar_t *const names[9],
                                const wchar_t *sl_dir, const wchar_t *log_dir)
 {
+    step("helper started");
     LUID luid = { luid_lo, luid_hi };
     if (!init_core(&luid, hwnd, w, h, sl_dir, log_dir)) return 0;
     HANDLE hh;
@@ -478,7 +498,35 @@ extern "C" int p12_bridge_init(uint32_t luid_lo, int32_t luid_hi, HWND hwnd, uin
                                       (void **)&cl_sr))) { fprintf(stderr, "p12: SR queue\n"); return 0; }
     cl_sr->Close();
     sr_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (ffx_fg && !init_fsr_fg(hwnd)) return 0;
+    if (ffx_fg && !init_fsr_fg(hwnd)) {
+        // full AMD FSR mode: no Streamline, so no DLSS to fall back to (present_core needs its frame tokens): not started,
+        // the game goes on without the add-on (review 3 #1: it crashed the helper on its first frame)
+        if (!sl_on) { fprintf(stderr, "p12: AMD frame generation could not start (AMD FSR mode)\n"); return 0; }
+        // AMD frame generation could not start (RTX 20/30, mixed mode): keep DLSS upscaling without frame generation on a
+        // plain flip swapchain, as with FGB_FSR_NOFG, rather than losing the add-on (review H2)
+        for (auto &r : hud_copy) if (r) { r->Release(); r = nullptr; }
+        // what a half-made AMD start left on the window: its swapchain (taken as sc, two buffers) or its context. A second
+        // flip swapchain on the same window gets E_ACCESSDENIED while one is alive (round 2 helper R2-1)
+        for (auto &b : bufs) if (b) { b->Release(); b = nullptr; }
+        sc = nullptr;   // AMD's swapchain: ffx_shutdown releases it
+        ffx_shutdown();
+        queue_idle(queue);
+        ffx_fg = false; fg_max = 0;
+        IDXGIFactory2 *pf = nullptr;
+        DXGI_SWAP_CHAIN_DESC1 d = { width, height, DXGI_FORMAT_R8G8B8A8_UNORM, FALSE, { 1, 0 }, DXGI_USAGE_RENDER_TARGET_OUTPUT, 3,
+                                    DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_ALPHA_MODE_UNSPECIFIED, 0 };
+        IDXGISwapChain1 *sc1 = nullptr;
+        HRESULT hr = SUCCEEDED(CreateDXGIFactory2(0, __uuidof(IDXGIFactory2), (void **)&pf))
+                         ? pf->CreateSwapChainForHwnd(queue, hwnd, &d, nullptr, nullptr, &sc1) : E_FAIL;
+        if (FAILED(hr)) { fprintf(stderr, "p12: AMD frame generation failed, and so did a plain swapchain (0x%08lx)\n", hr); if (pf) pf->Release(); return 0; }
+        pf->MakeWindowAssociation(hwnd, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+        pf->Release();
+        p_hwnd = hwnd;
+        sc1->QueryInterface(__uuidof(IDXGISwapChain3), (void **)&sc);
+        sc1->Release();
+        for (uint32_t i = 0; i < 3; i++) sc->GetBuffer(i, __uuidof(ID3D12Resource), (void **)&bufs[i]);
+        fprintf(stderr, "  p12: AMD frame generation did not start - DLSS upscaling without frame generation\n");
+    }
     init_tail();
     return 1;
 }
@@ -696,6 +744,28 @@ static void set_constants(FrameToken &tk, int reset)
     k.cameraPinholeOffset = float2(0, 0);
     k.cameraPos = float3(0, 0, 0); k.cameraUp = float3(0, 1, 0); k.cameraRight = float3(1, 0, 0); k.cameraFwd = float3(0, 0, 1);
     k.cameraNear = 0.1f; k.cameraFar = 1000.0f; k.cameraFOV = 1.0f; k.cameraAspectRatio = (float)width / height;
+    // DLSS-G's camera from the game's view-projection, as the FSR path does (review H5: it had placeholders; a candidate
+    // for units flickering in generated frames). The matrices stay identity: only the combined view-projection is known.
+    static CamVp sl_cam = { 0.1f, 1000, 1, { 0, 0, 0 }, { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };   // last valid camera
+    CamVp c;
+    if (cam_from_vp(view_vp, &c)) sl_cam = c;
+    k.cameraPos = float3(sl_cam.pos[0], sl_cam.pos[1], sl_cam.pos[2]);
+    k.cameraUp = float3(sl_cam.up[0], sl_cam.up[1], sl_cam.up[2]);
+    k.cameraRight = float3(sl_cam.right[0], sl_cam.right[1], sl_cam.right[2]);
+    k.cameraFwd = float3(sl_cam.fwd[0], sl_cam.fwd[1], sl_cam.fwd[2]);
+    k.cameraNear = sl_cam.nearz; k.cameraFar = sl_cam.farz; k.cameraFOV = sl_cam.fov_y;
+    // the projection to go with them (round 2 helper R2-3: identity contradicted the scalars). SL's convention, as
+    // clipToPrevClip (row-major, row vectors); view space = (right, up, forward) with w = depth along forward, which is
+    // how cam_from_vp reads the game's matrix: clip = (sx x, sy y, A z + B, z), A = f/(f-n), B = -n f/(f-n).
+    {
+        float n = sl_cam.nearz, f = sl_cam.farz, sy = 1.0f / tanf(sl_cam.fov_y * 0.5f), sx = sy / k.cameraAspectRatio;
+        float A = f / (f - n), B = -n * f / (f - n);
+        float4x4 p{}, ip{};
+        p.row[0] = float4(sx, 0, 0, 0); p.row[1] = float4(0, sy, 0, 0); p.row[2] = float4(0, 0, A, 1); p.row[3] = float4(0, 0, B, 0);
+        ip.row[0] = float4(1 / sx, 0, 0, 0); ip.row[1] = float4(0, 1 / sy, 0, 0);
+        ip.row[2] = float4(0, 0, 0, 1 / B); ip.row[3] = float4(0, 0, 1, -A / B);
+        k.cameraViewToClip = p; k.clipToCameraView = ip;
+    }
     k.depthInverted = Boolean::eFalse; k.cameraMotionIncluded = Boolean::eTrue; k.motionVectors3D = Boolean::eFalse;
     k.reset = reset ? Boolean::eTrue : Boolean::eFalse;
     p_slSetConstants(k, tk, viewport);
@@ -1016,12 +1086,12 @@ static int present_fsr(uint32_t n, int reset, int sr_done, int hud_post)
     return 1;
 }
 
-/* bridge, present thread: frame generation. With SR on this frame the HUD-less image is SR output n % 2. Waits game
-   fence 2n+2 (final colour), signals present fence n+1 once frame n's inputs are read. */
+/* bridge, present thread: frame generation. With SR on this frame the HUD-less image is SR output n % 2, unless the game
+   wrote its own after SR into _hudless (hud_post: SR output + ReShade's effects, full size). Waits game fence 2n+2 (final
+   colour), signals present fence n+1 once frame n's inputs are read. */
 extern "C" int p12_bridge_present(uint32_t n, int reset, int sr_done, uint32_t in_w, uint32_t in_h, int hud_post)
 {
     br_iw = in_w; br_ih = in_h;
-    /* hud_post: the game wrote its own HUD-less image after SR into _hudless (full size: SR output + ReShade's effects) */
     if (sr_done && hud_post) st_hud_post++;
     if (ffx_fg) return present_fsr(n, reset, sr_done, hud_post);
     return present_core(n, br[0], sr_done && !hud_post ? br[4 + n % 2] : br[1], br[2], br[3], reset, 0, f_game, 2ull * n + 2, f_done, n + 1, sr_done);
